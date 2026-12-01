@@ -1,31 +1,26 @@
 """Vibration trend classification and onset estimation.
 
-Reads one JSON line per case: {"timestamps": [...], "values": [...]}
-(elapsed days, strictly increasing; positive amplitudes).
-Writes one JSON line per case: {"label": ..., "onset_time": ...}.
+Reads JSON cases ({"timestamps": [...], "values": [...]}) from
+MAKEFUN_INPUT_DIR (default /input) and writes one JSON answer
+({"label": ..., "onset_time": ...}) per case to MAKEFUN_OUTPUT_DIR
+(default /output). Deterministic; Python standard library only.
 
-Method (log-amplitude space, robust medians throughout):
-  1. Drop low "floor" readings logged while inactive (a tight low
-     cluster, well below the active level). Glitch timestamps still
-     count for the data-sufficiency rules, but glitch values are
-     excluded from every level estimate.
-  2. Rules A/B: fewer than 15 active readings, or an active span
-     under 14 days, is insufficient_data whatever the shape.
-  3. A change that persists to the end is a step or a sustained
-     rise: a two-constant (step) fit of binned medians is compared
-     with a straight-line fit; the step wins only when it fits
-     clearly better, which also handles two-stage and slowing rises.
-  4. A peak that returns to baseline is a spike when the elevation
-     is large, multi-reading and multi-day, with a sustained
-     recovery; a brief transient is not a spike.
-  5. Rule C: a clear upward departure only at the very end, with
-     2-5 elevated readings and under 7 days of tail, is
-     insufficient_data (a restart transient, a return to an earlier
-     high regime, or a lone glitch does not trigger it).
-  6. Anything else is no_change.
-
-Only the Python standard library is used. The program is fully
-deterministic: no randomness, no wall-clock, no network.
+Method outline:
+  * Work in log space (amplitudes are multiplicative).
+  * Separate low inactive ("floor") readings from active readings by
+    the largest gap in the sorted log values, with a guard so that a
+    genuine early baseline below a later step is not discarded.
+  * Apply the insufficient-data rules on the active readings.
+  * Summarise active readings in adaptive equal-count time bins
+    (median log value per bin), which suppresses isolated glitches
+    and averages recurring operating levels.
+  * Compare constant / step / rise / spike models over candidate
+    onsets with a Huber-robust weighted fit; candidate onsets must
+    leave enough active readings and span on both sides for a change
+    to be confirmable.
+  * Classify from the winning model plus effect-size gates, check
+    the end-of-series departure rule, and refine the onset on the
+    raw active readings near the winning change point.
 """
 
 import bisect
@@ -34,737 +29,1292 @@ import math
 import os
 import sys
 
-LABELS = (
-    "sustained_rise",
-    "step_stable",
-    "spike_recovery",
-    "no_change",
-    "insufficient_data",
-)
-
-LN = math.log
+CHANGE_LABELS = ("sustained_rise", "step_stable", "spike_recovery")
 
 
-def median(xs):
-    """Median of a non-empty sequence (does not mutate the input)."""
-    s = sorted(xs)
-    n = len(s)
-    mid = n // 2
-    if n % 2:
-        return s[mid]
-    return 0.5 * (s[mid - 1] + s[mid])
+# ----------------------------------------------------------------------
+# Small numeric helpers
+# ----------------------------------------------------------------------
 
-
-def trimmed_mean(xs, trim=0.1):
-    """Mean after dropping the outer `trim` fraction on each side."""
-    s = sorted(xs)
-    n = len(s)
-    k = int(n * trim)
-    if n - 2 * k <= 0:
-        return sum(s) / n
-    core = s[k:n - k] if k else s
-    return sum(core) / len(core)
-
-
-def _pct(sorted_vals, q):
-    """q-th percentile (0..1) by nearest rank."""
+def _median(sorted_vals):
     n = len(sorted_vals)
     if n == 0:
-        return None
-    k = min(n - 1, max(0, int(q * n)))
-    return sorted_vals[k]
+        return 0.0
+    mid = n // 2
+    if n % 2:
+        return sorted_vals[mid]
+    return 0.5 * (sorted_vals[mid - 1] + sorted_vals[mid])
 
 
-def strip_end_burst(ct, cl):
-    """Drop a dense end burst from a reading list.
+def _quantile(sorted_vals, q):
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return sorted_vals[0]
+    pos = q * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
-    The dev series end with a burst of readings packed into the
-    final day or two, all at the final level. Left in, they
-    overweight the final level in a late window (a third or more
-    of it) and skew its mix of operating modes. Returns the
-    readings with the trailing pack removed.
+
+def _fit_huber_regime(cols, y, w, delta, pre_mask):
+    """Huber fit with a latent two-level operating regime.
+
+    The readings alternate between two operating levels, so the
+    model is L0 + b*r + (family terms), with r in {0, 1} assigned
+    per reading to the nearer level. The level separation b is
+    estimated from the pre-onset readings only and held fixed:
+    fitted globally it would absorb a step's amplitude, since
+    post-step readings are systematically higher. Returns
+    family-format params [baseline, family...] where baseline is
+    the regime-weighted mean level, plus the Huber loss. Falls
+    back to the plain fit when the pre-onset levels are not
+    really separated.
     """
-    ct = list(ct)
-    cl = list(cl)
-    while len(ct) >= 5:
-        cut = len(ct) - 1
-        while cut > 0 and ct[-1] - ct[cut - 1] < 1.0:
-            cut -= 1
-        if len(ct) - cut >= 5:
-            ct = ct[:cut]
-            cl = cl[:cut]
-        else:
-            break
-    return ct, cl
-
-
-def level_pair(vals):
-    """(p25, p75) of log values after dropping the top decile.
-
-    The top decile holds a restart transient's decay tail or an
-    overshoot, which would otherwise lift the 75th percentile of
-    a short window; the bulk of the window (including both
-    operating modes) is untouched. Comparing the same two
-    percentiles across windows cancels a change in the mix of
-    operating levels, which would move the median without any
-    real change.
-    """
-    if not vals:
-        return None, None
-    s = sorted(vals)
-    k = max(3, int(0.9 * len(s)))
-    kept = s[:k]
-    return _pct(kept, 0.25), _pct(kept, 0.75)
-
-
-def window_level(vals):
-    """Mid-level of a window: the mean of its p25 and p75 (log)."""
-    lo, hi = level_pair(vals)
-    if lo is None:
-        return None
-    return 0.5 * (lo + hi)
-
-
-def split_floor(ts, lv):
-    """Split inactive floor readings from active ones.
-
-    Floor readings form a tight cluster far below the active level.
-    A first cut at 0.37x the median level finds the floor when there
-    is one; the cut is then refined to the geometric mean of the two
-    cluster medians. Returns (active_idx, floor_idx) as index lists.
-    """
-    n = len(lv)
-    med = median(lv)
-    low = [i for i in range(n) if lv[i] < med - 1.0]
-    if not low or len(low) == n:
-        return list(range(n)), []
-    rest = [i for i in range(n) if lv[i] >= med - 1.0]
-    if len(rest) < 4:
-        return list(range(n)), []
-    floor_med = median([lv[i] for i in low])
-    act_med = median([lv[i] for i in rest])
-    if act_med - floor_med < 0.5:
-        # No clear separation: keep everything active.
-        return list(range(n)), []
-    thr = 0.5 * (floor_med + act_med)
-    active = [i for i in range(n) if lv[i] >= thr]
-    floor = [i for i in range(n) if lv[i] < thr]
-    if len(active) < 4:
-        return list(range(n)), []
-    return active, floor
-
-
-def find_glitches(ta, la):
-    """Flag isolated single readings far from both neighbours.
-
-    A glitch deviates strongly from the median of the readings on
-    each side while the two sides agree with each other. Genuine
-    steps, ramps and multi-reading elevations fail the agreement
-    test and are kept. Returns a set of positions into ta/la.
-    """
-    n = len(la)
-    bad = set()
-    if n < 5:
-        return bad
-    dev = LN(2.2)
-    agree = LN(1.6)
+    params, loss = _fit_huber(cols, y, w, delta)
+    n = len(y)
+    pre_y = sorted(y[i] for i in range(n) if pre_mask[i])
+    if len(pre_y) < 10:
+        return params, loss
+    b = _quantile(pre_y, 0.75) - _quantile(pre_y, 0.25)
+    if b < 0.05:
+        return params, loss
+    r = []
     for i in range(n):
-        left = la[max(0, i - 4):i]
-        right = la[i + 1:i + 5]
-        if left and right:
-            ml = median(left)
-            mr = median(right)
-            if abs(ml - mr) < agree:
-                if (la[i] - ml > dev and la[i] - mr > dev) or (
-                    ml - la[i] > dev and mr - la[i] > dev
-                ):
-                    bad.add(i)
-        elif left or right:
-            nb = left if left else right
-            if len(nb) >= 3:
-                m = median(nb)
-                spread = max(nb) - min(nb)
-                if abs(la[i] - m) > LN(3.0) and spread < LN(1.5):
-                    bad.add(i)
-    return bad
+        pred = sum(params[c] * cols[c][i] for c in range(len(cols)))
+        r.append(1.0 if y[i] > pred else 0.0)
+    best = None
+    for _ in range(2):
+        y_adj = [y[i] - b * r[i] for i in range(n)]
+        p, _ = _fit_huber(cols, y_adj, w, delta)
+        loss_r = 0.0
+        for i in range(n):
+            pred = b * r[i] + sum(p[c] * cols[c][i] for c in range(len(cols)))
+            loss_r += w[i] * _huber_rho((y[i] - pred) / delta)
+        if best is None or loss_r < best[1]:
+            frac = sum(r) / n
+            best = ([p[0] + b * frac] + p[1:], loss_r)
+        new_r = []
+        for i in range(n):
+            rest = sum(p[c] * cols[c][i] for c in range(len(cols)))
+            d_lo = abs(y[i] - rest)
+            d_hi = abs(y[i] - (rest + b))
+            new_r.append(1.0 if d_hi <= d_lo else 0.0)
+        if new_r == r:
+            break
+        r = new_r
+    return best if best is not None else (params, loss)
 
 
-def time_bins(ts, lv, width):
-    """Median log level per time bin; returns [(centre, med, count)]."""
-    if not ts:
-        return []
-    t0 = ts[0]
-    buckets = {}
-    for t, v in zip(ts, lv):
-        k = int((t - t0) // width)
-        buckets.setdefault(k, []).append(v)
-    out = []
-    for k in sorted(buckets):
-        vals = buckets[k]
-        if len(vals) >= 1:
-            out.append((t0 + (k + 0.5) * width, median(vals), len(vals)))
+def _solve_linear(mat, vec):
+    """Solve a tiny dense linear system by Gaussian elimination."""
+    n = len(vec)
+    aug = [list(mat[i]) + [vec[i]] for i in range(n)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            aug[col][col] += 1e-9
+            piv = col
+        if piv != col:
+            aug[col], aug[piv] = aug[piv], aug[col]
+        pivot_val = aug[col][col]
+        for r in range(col + 1, n):
+            factor = aug[r][col] / pivot_val
+            if factor == 0.0:
+                continue
+            for c in range(col, n + 1):
+                aug[r][c] -= factor * aug[col][c]
+    out = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        acc = aug[i][n]
+        for c in range(i + 1, n):
+            acc -= aug[i][c] * out[c]
+        out[i] = acc / aug[i][i] if abs(aug[i][i]) > 1e-12 else 0.0
     return out
 
 
-def post_shape(ct, cl, split_t):
-    """Step or rise? Judged on the post-split period alone.
+def _huber_rho(u):
+    au = abs(u)
+    if au <= 1.0:
+        return 0.5 * u * u
+    return au - 0.5
 
-    The post-split readings (from 2 days after the split, so a
-    step's own ramp does not count) are binned, each bin's level
-    the mean of its p25 and p75, and two models are fitted: a
-    constant level (step) and a straight line (rise). A rise wins
-    only when the line fits clearly better AND climbs by at least
-    0.15 log over the post period. (The climb is measured after
-    the transition has settled, so for a saturating rise it is
-    only the tail of the total change; scaling the threshold to
-    the total change would call such a rise a step.) Returns
-    "step", "rise", or None when there is too little post data
-    to tell. Returns (shape, slope, intercept) of the fitted
-    post line (log level vs time), or (None, None, None) when
-    there is too little post data to tell.
+
+def _fit_huber(cols, y, w, delta):
+    """Weighted Huber-robust linear fit.
+
+    cols: list of basis columns (each a list aligned with y).
+    Returns (params, loss) where loss = sum w * rho(r / delta).
+    Deterministic IRLS with a fixed iteration count.
     """
-    post = [(t, v) for t, v in zip(ct, cl) if t >= split_t + 2.0]
-    if len(post) < 8:
-        return None
-    # Strip a dense end burst (the dev series end with a burst of
-    # readings packed into the final day or two, all at the final
-    # level): it would otherwise drag the last bin toward the
-    # final level and bend the line fit for a rise.
-    while len(post) >= 5:
-        cut = len(post) - 1
-        while cut > 0 and post[-1][0] - post[cut - 1][0] < 1.0:
-            cut -= 1
-        if len(post) - cut >= 5:
-            post = post[:cut]
+    k = len(cols)
+    n = len(y)
+    if k == 0 or n == 0:
+        return [], float("inf")
+    rows = list(zip(*cols))
+    pairs = [(a, b) for a in range(k) for b in range(a, k)]
+    outers = [tuple(row[a] * row[b] for a, b in pairs) for row in rows]
+    weights = list(w)
+    params = [0.0] * k
+    for _ in range(12):
+        flat = [0.0] * len(pairs)
+        vec = [0.0] * k
+        for i in range(n):
+            wi = weights[i]
+            if wi == 0.0:
+                continue
+            row = rows[i]
+            wy = wi * y[i]
+            for a in range(k):
+                vec[a] += wy * row[a]
+            oi = outers[i]
+            for j in range(len(pairs)):
+                flat[j] += wi * oi[j]
+        mat = [[0.0] * k for _ in range(k)]
+        for j, (a, b) in enumerate(pairs):
+            mat[a][b] = flat[j]
+            mat[b][a] = flat[j]
+        for a in range(k):
+            mat[a][a] += 1e-9
+        new_params = _solve_linear(mat, vec)
+        shift = max(abs(new_params[c] - params[c]) for c in range(k))
+        params = new_params
+        for i in range(n):
+            row = rows[i]
+            pred = 0.0
+            for c in range(k):
+                pred += params[c] * row[c]
+            r = (y[i] - pred) / delta
+            ar = abs(r)
+            weights[i] = w[i] * (1.0 if ar <= 1.0 else 1.0 / ar)
+        if shift < 1e-7:
+            break
+    loss = 0.0
+    for i in range(n):
+        row = rows[i]
+        pred = 0.0
+        for c in range(k):
+            pred += params[c] * row[c]
+        loss += w[i] * _huber_rho((y[i] - pred) / delta)
+    return params, loss
+
+
+# ----------------------------------------------------------------------
+# Series preparation
+# ----------------------------------------------------------------------
+
+def _split_active(pairs):
+    """Split (t, logv) pairs into active readings.
+
+    Floor readings form a low cluster separated from active readings
+    by a wide multiplicative gap. Two guards keep genuine signal:
+      * if the high cluster is one contiguous temporal block with low
+        readings on both sides, that is a spike on a baseline, not a
+        floor/active split;
+      * a low cluster lying entirely before the high cluster, spanning
+        at least 10 days with at least 6 readings and sitting within a
+        factor 5 of the high cluster, is an early baseline (a step).
+    An interleaved split also requires the low cluster to sit at or
+    below 0.42x the high cluster's level, so that two recurring
+    operating levels are not mistaken for floor and active.
+    """
+    if not pairs:
+        return []
+    logs_sorted = sorted(lv for _, lv in pairs)
+    best_gap = 0.0
+    best_cut = None
+    for i in range(len(logs_sorted) - 1):
+        gap = logs_sorted[i + 1] - logs_sorted[i]
+        if gap > best_gap:
+            best_gap = gap
+            best_cut = 0.5 * (logs_sorted[i] + logs_sorted[i + 1])
+    if best_cut is None or best_gap < math.log(1.4):
+        return list(pairs)
+    lower = [(t, lv) for t, lv in pairs if lv < best_cut]
+    upper = [(t, lv) for t, lv in pairs if lv >= best_cut]
+    if not lower or not upper:
+        return list(pairs)
+    lower_med = _median(sorted(lv for _, lv in lower))
+    upper_med = _median(sorted(lv for _, lv in upper))
+    ratio = math.exp(upper_med - lower_med)
+    u_first = min(t for t, _ in upper)
+    u_last = max(t for t, _ in upper)
+    lower_inside = any(u_first < t < u_last for t, _ in lower)
+    lower_before = any(t < u_first for t, _ in lower)
+    lower_after = any(t > u_last for t, _ in lower)
+    if not lower_inside and lower_before and lower_after:
+        return list(pairs)  # spike pattern: keep everything active
+    lower_max_t = max(t for t, _ in lower)
+    if lower_max_t < u_first:
+        lower_span = lower_max_t - min(t for t, _ in lower)
+        upper_span = u_last - u_first
+        if len(lower) >= 6 and lower_span >= 10.0 and upper_span >= 14.0 and ratio <= 5.0:
+            return list(pairs)
+        return upper
+    if ratio < 1.0 / 0.42:
+        return list(pairs)
+    return upper
+
+
+def _bin_location(logs):
+    """Robust bin level from log values.
+
+    Trimmed mean for bins of 5+ (drops one glitch at either end);
+    plain mean for smaller bins (the median of a few readings drawn
+    from two operating levels jumps between them, the mean does
+    not; a glitch-inflated small bin is downweighted later by the
+    Huber fit).
+    """
+    if len(logs) >= 5:
+        s = sorted(logs)
+        core = s[1:-1]
+        return sum(core) / len(core)
+    return sum(logs) / len(logs)
+
+
+def _make_bins(active):
+    """Equal-count bins over active readings: (times, levels, weights).
+
+    Bins hold about ten readings so the recurring operating levels
+    average out; onset precision is recovered later on raw readings.
+    """
+    m = len(active)
+    nbins = max(8, min(60, m // 10))
+    nbins = min(nbins, m)
+    bt, by, bw = [], [], []
+    for b in range(nbins):
+        lo = (b * m) // nbins
+        hi = ((b + 1) * m) // nbins
+        if hi <= lo:
+            hi = lo + 1
+        seg = active[lo:hi]
+        bt.append(_median(sorted(t for t, _ in seg)))
+        by.append(_bin_location([lv for _, lv in seg]))
+        bw.append(float(len(seg)))
+    return bt, by, bw
+
+
+def _make_fine_bins(active):
+    """Finer equal-count bins (about two readings each) for trend
+    and slope checks, where coarse bins leave too few points."""
+    m = len(active)
+    nbins = max(12, min(48, m // 2))
+    nbins = min(nbins, m)
+    bt, by, bw = [], [], []
+    for b in range(nbins):
+        lo = (b * m) // nbins
+        hi = ((b + 1) * m) // nbins
+        if hi <= lo:
+            hi = lo + 1
+        seg = active[lo:hi]
+        bt.append(_median(sorted(t for t, _ in seg)))
+        by.append(_bin_location([lv for _, lv in seg]))
+        bw.append(float(len(seg)))
+    return bt, by, bw
+
+
+def _noise_sigma(by):
+    """Robust noise scale of bin medians from successive differences."""
+    if len(by) < 3:
+        return 0.08
+    diffs = sorted(abs(by[i + 1] - by[i]) for i in range(len(by) - 1))
+    mad = _median(diffs)
+    sigma = 1.4826 * mad / math.sqrt(2.0)
+    return min(0.25, max(0.015, sigma))
+
+
+# ----------------------------------------------------------------------
+# Model bases (all linear in their parameters given the onset)
+# ----------------------------------------------------------------------
+
+def _clip01(x):
+    if x < 0.0:
+        return 0.0
+    if x > 1.0:
+        return 1.0
+    return x
+
+
+def _step_cols(times, tau, ramp):
+    post = []
+    for t in times:
+        if ramp > 0.0:
+            post.append(_clip01((t - tau) / ramp))
         else:
-            break
-    if len(post) < 8:
-        return None, None, None
-    # Bin the post readings; each bin's level is the mean of its
-    # p25 and p75, not its median: with two operating modes a
-    # median lands on one mode or the other depending on the mix
-    # of readings in the bin, while the p25/p75 mean sits stably
-    # between the modes. Bins with too few readings are dropped.
-    width = max(6.0, (post[-1][0] - post[0][0]) / 5.0)
-    t0 = post[0][0]
-    buckets = {}
-    for t, v in post:
-        buckets.setdefault(int((t - t0) // width), []).append((t, v))
-    bins = []
-    for k in sorted(buckets):
-        vals = buckets[k]
-        if len(vals) < 3:
-            continue
-        lvl = window_level([v for _, v in vals])
-        if lvl is None:
-            continue
-        bins.append((t0 + (k + 0.5) * width, lvl))
-    if len(bins) < 3:
-        return None, None, None
-    xs = [b[0] for b in bins]
-    ys = [b[1] for b in bins]
-    mean = sum(ys) / len(ys)
-    sse_const = sum((y - mean) ** 2 for y in ys)
-    n = float(len(xs))
-    mx = sum(xs) / n
-    my = mean
-    sxx = sum((x - mx) ** 2 for x in xs)
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    slope = sxy / sxx if sxx > 0 else 0.0
-    inter = my - slope * mx
-    sse_line = sum((y - (inter + slope * x)) ** 2 for x, y in zip(xs, ys))
-    # A rise must also climb between the halves of the post
-    # period: a line fitted to a handful of noisy bins can look
-    # rising for a flat step (a few bins scattered by operating-
-    # level mix), but a step's first and last bins sit at the same
-    # level, while a rise's last bins sit clearly above its first.
-    halves = None
-    if len(bins) >= 4:
-        halves = (
-            sum(b[1] for b in bins[-2:]) / 2.0
-            - sum(b[1] for b in bins[:2]) / 2.0
-        )
-    if (
-        sse_line < 0.5 * sse_const
-        and slope * (xs[-1] - xs[0]) >= 0.15
-        and halves is not None and halves >= 0.15
-    ):
-        return "rise", slope, inter
-    return "step", slope, inter
+            post.append(1.0 if t >= tau else 0.0)
+    return [[1.0] * len(times), post]
 
 
-def best_step_split(ct, cl, span):
-    """Global scan for the single best step location.
+def _rise_shape(f, shape):
+    if f <= 0.0:
+        return 0.0
+    if shape == "lin":
+        return f
+    if shape == "pow075":
+        return f ** 0.75
+    if shape == "pow13":
+        return f ** 1.3
+    if shape == "quad":
+        return f * f
+    if shape == "sqrt":
+        return math.sqrt(f)
+    if shape == "vlin":
+        # linear growth in value (reference magnitude 3x), in log space
+        return math.log1p(2.0 * f) / math.log(3.0)
+    if shape == "vquad":
+        # accelerating growth in value (reference magnitude 6x), in log space
+        return math.log1p(5.0 * f * f) / math.log(6.0)
+    # two-stage: half the growth at onset, the rest halfway through
+    return 0.5 if f < 0.5 else 1.0
 
-    Long windows (a fifth of the span) average over operating-level
-    blocks, so the score peaks at the real transition rather than at
-    a block boundary. Returns (tau0, score0, first_tau): the best
-    split, its score, and the first grid point whose score reaches
-    half the best score -- the transition zone starts there, about
-    half a window before the best split for a step.
+
+def _rise_cols(times, tau, t_end, shape):
+    span = max(t_end - tau, 1e-9)
+    col = [_rise_shape(_clip01((t - tau) / span), shape) for t in times]
+    return [[1.0] * len(times), col]
+
+
+def _spike_cols(times, tau, dur):
+    """Pulse basis p (plateau then decay) and recovery basis q.
+
+    Model: L0 + A*p + B*q, where p is 1 on [tau, tau+dur] and decays
+    to 0 over the next min(4, dur) days while q ramps 0 -> 1 over the
+    same window. Peak level is L0 + A, recovered level is L0 + B.
     """
-    if len(ct) < 12:
-        return None, None, None
-    win = max(12.0, span / 5.0)
-    step = max(1.0, span / 200.0)
-    scores = []
-    t = ct[0]
-    while t <= ct[-1]:
-        i = bisect.bisect_left(ct, t - win)
-        j = bisect.bisect_left(ct, t)
-        k = bisect.bisect_left(ct, t + win)
-        if j - i >= 6 and k - j >= 7:
-            scores.append((t, median(cl[j:k]) - median(cl[i:j])))
-        t += step
-    if not scores:
-        return None, None, None
-    best_tau, best_score = max(scores, key=lambda s: s[1])
-    # First sustained half-score point: the score must stay at or
-    # above half the best score for three grid points in a row, so
-    # a single noisy window cannot fake an early transition.
-    first_tau = None
-    for i in range(len(scores) - 2):
-        if all(s >= 0.5 * best_score for _, s in scores[i:i + 3]):
-            first_tau = scores[i][0]
-            break
-    return best_tau, best_score, first_tau
+    dec = min(4.0, dur)
+    p, q = [], []
+    for t in times:
+        if t < tau:
+            p.append(0.0)
+            q.append(0.0)
+        elif t <= tau + dur:
+            p.append(1.0)
+            q.append(0.0)
+        elif t <= tau + dur + dec:
+            s = (t - tau - dur) / dec
+            p.append(1.0 - s)
+            q.append(s)
+        else:
+            p.append(0.0)
+            q.append(1.0)
+    return [[1.0] * len(times), p, q]
 
 
-def refine_step_onset(ct, cl, lo, hi):
-    """Best raw-data split between lo and hi.
+# ----------------------------------------------------------------------
+# Candidate onsets and model scan
+# ----------------------------------------------------------------------
 
-    A change-point score: the difference of the pre/post means,
-    weighted by sqrt(n_pre * n_post / (n_pre + n_post)). Means
-    over all readings on each side average over operating-level
-    blocks, and the count weighting keeps the estimate from
-    drifting toward the ends; windowed medians jitter too much
-    for a small step, and an unweighted global score saturates
-    days before the true onset.
-    """
-    n = len(ct)
-    if n < 13:
+def _confirmable(at, tau):
+    """A change at tau leaves enough readings and span on both sides."""
+    m = len(at)
+    pre_n = bisect.bisect_left(at, tau)
+    if pre_n < 6 or m - pre_n < 7:
+        return False
+    if at[pre_n - 1] - at[0] < 9.0:
+        return False
+    return at[-1] - tau >= 13.0
+
+
+def _fine_bins(active):
+    m = len(active)
+    nbins = max(40, min(300, m // 3))
+    nbins = min(nbins, m)
+    ft, fy, fw = [], [], []
+    for b in range(nbins):
+        lo = (b * m) // nbins
+        hi = ((b + 1) * m) // nbins
+        if hi <= lo:
+            hi = lo + 1
+        seg = active[lo:hi]
+        ft.append(_median(sorted(t for t, _ in seg)))
+        fy.append(_bin_location([lv for _, lv in seg]))
+        fw.append(float(len(seg)))
+    return ft, fy, fw
+
+
+def _weighted_median(vals, weights):
+    pairs = sorted(zip(vals, weights))
+    total = sum(weights)
+    acc = 0.0
+    for v, w in pairs:
+        acc += w
+        if acc >= 0.5 * total:
+            return v
+    return pairs[-1][0]
+
+
+def _spike_candidate_taus(active, ft, fy, fw):
+    """Onset candidates from elevated fine-bin clusters."""
+    base_f = _weighted_median(fy, fw)
+    cut = base_f + math.log(1.28)
+    elevated = [i for i in range(len(ft)) if fy[i] > cut]
+    if not elevated:
+        return []
+    clusters = []
+    start = prev = elevated[0]
+    for i in elevated[1:]:
+        if i - prev <= 2:
+            prev = i
+        else:
+            clusters.append((start, prev))
+            start = prev = i
+    clusters.append((start, prev))
+    taus = []
+    for c0, _c1 in clusters:
+        if c0 > 0:
+            taus.append(0.5 * (ft[c0 - 1] + ft[c0]))
+        taus.append(ft[c0])
+    return taus
+
+
+def _family_best(ps_stage1, stage1_times, stage1_ys, ps_raw, pt, py, pw, delta,
+                 at, kind, variants, cand1, t_end, bin_width):
+    """Two-stage family fit: LS scan on fine bins, then LS + Huber
+    re-ranking on raw readings around the stage-1 winner."""
+    def ls_scan(ps, times, ys, taus):
+        scored = []
+        for tau in taus:
+            for var in variants:
+                if kind == "spike":
+                    rec_n = len(at) - bisect.bisect_right(at, tau + var)
+                    if rec_n < 3:
+                        continue
+                loss, params = _ls_loss_candidate(ps, times, ys, kind, tau, var, t_end)
+                scored.append((loss, tau, var, params))
+        scored.sort(key=lambda x: (x[0], x[1], str(x[2])))
+        return scored
+
+    scored1 = ls_scan(ps_stage1, stage1_times, stage1_ys, cand1)
+    if not scored1:
         return None
-    # Prefix sums for O(1) means.
-    pref = [0.0]
-    for v in cl:
-        pref.append(pref[-1] + v)
-    step = max(0.5, (hi - lo) / 24.0)
+    # Seed stage 2 from each variant's best onset, so a shape whose
+    # optimum sits elsewhere is not crowded out by the family winner.
+    seeds = []
+    seen_vars = set()
+    for _loss, tau, var, _params in scored1:
+        if var in seen_vars:
+            continue
+        seen_vars.add(var)
+        if all(abs(tau - s) >= 2.0 for s in seeds):
+            seeds.append(tau)
+    reach = max(10.0, 3.0 * bin_width)
+    cand2 = []
+    for i in range(len(pt) - 1):
+        mid = 0.5 * (pt[i] + pt[i + 1])
+        if any(abs(mid - s) <= reach for s in seeds) and _confirmable(at, mid):
+            cand2.append(mid)
+    if not cand2:
+        cand2 = seeds
+    if len(cand2) > 100:
+        step = len(cand2) / 100.0
+        cand2 = [cand2[int(j * step)] for j in range(100)]
+    scored2 = ls_scan(ps_raw, pt, py, cand2)
+    if not scored2:
+        return None
+    shortlist = []
+    seen_var = set()
+    for _loss, tau, var, ls_params in scored2:
+        if var not in seen_var:
+            seen_var.add(var)
+            shortlist.append((tau, var, ls_params))
+    for _loss, tau, var, ls_params in scored2:
+        if len(shortlist) >= 8:
+            break
+        if all(abs(tau - s[0]) >= 0.75 or var != s[1] for s in shortlist):
+            if (tau, var, ls_params) not in shortlist:
+                shortlist.append((tau, var, ls_params))
     best = None
-    best_score = None
-    t = lo
-    while t <= hi:
-        j = bisect.bisect_left(ct, t)
-        n_pre = j
-        n_post = n - j
-        if n_pre >= 6 and n_post >= 7:
-            mean_pre = pref[j] / n_pre
-            mean_post = (pref[n] - pref[j]) / n_post
-            score = (mean_post - mean_pre) * math.sqrt(
-                n_pre * n_post / (n_pre + n_post)
-            )
-            if best_score is None or score > best_score:
-                best_score = score
-                best = t
-        t += step
+    for tau, var, ls_params in shortlist[:5]:
+        params, loss = _fit_huber_regime(_model_cols(kind, pt, tau, var, t_end), py, pw, delta, [t < tau for t in pt])
+        if kind == "rise":
+            # An early onset with a slow shape can mimic a later
+            # departure; prefer the later onset among near-ties.
+            loss += 0.03 * (t_end - tau)
+        if best is None or loss < best["loss"]:
+            best = {"loss": loss, "tau": tau, "params": params, "ls_params": ls_params}
+            if kind == "step":
+                best["ramp"] = var
+            elif kind == "rise":
+                best["shape"] = var
+            else:
+                best["dur"] = var
     return best
 
 
-def rise_onset(ct, cl, base, end_level, line=None):
-    """First time a 12-day forward median stays clearly above base.
+def _raw_scan(active):
+    """Fit constant/step/rise/spike families on the raw readings."""
+    m = len(active)
+    stride = max(1, m // 800)
+    pts = active[::stride]
+    pt = [t for t, _ in pts]
+    py = [lv for _, lv in pts]
+    flags = _mark_glitches(active)
+    pw = [0.2 if flags[i] else 1.0 for i in range(0, m, stride)]
+    t_end = pt[-1]
+    # Noise scale from successive differences: a trend inflates the
+    # spread of the values themselves, but not of their differences.
+    diffs = sorted(abs(py[i + 1] - py[i]) for i in range(len(py) - 1))
+    sigma = min(0.35, max(0.02, 1.4826 * _median(diffs) / math.sqrt(2.0))) if diffs else 0.1
+    delta = 1.345 * sigma
+    _, const_loss = _fit_huber([[1.0] * len(pts)], py, pw, delta)
 
-    `line` is the (slope, intercept) of the post-shape line fit
-    (log level vs time), when one was fitted; for a small total
-    rise it gives the onset directly by back-extrapolation, since
-    a forward-median crossing is most of the rise late.
+    at = [t for t, _ in active]
+    ft, fy, fw = _fine_bins(active)
+    bin_width = (ft[-1] - ft[0]) / max(1, len(ft) - 1) if len(ft) > 1 else 1.0
+    ps_fine = _PrefixSums(ft, fy, fw)
+    ps_raw = _PrefixSums(pt, py, pw)
+    cand1 = []
+    for i in range(len(ft) - 1):
+        tau = 0.5 * (ft[i] + ft[i + 1])
+        if _confirmable(at, tau):
+            cand1.append(tau)
+    step = _family_best(ps_fine, ft, fy, ps_raw, pt, py, pw, delta, at,
+                        "step", [0.0, 2.0], cand1, t_end, bin_width)
+    rise = _family_best(ps_fine, ft, fy, ps_raw, pt, py, pw, delta, at,
+                        "rise", ["lin", "pow075", "pow13", "quad", "sqrt", "vlin", "vquad", "two"],
+                        cand1, t_end, bin_width)
+    spike_taus = [t for t in _spike_candidate_taus(active, ft, fy, fw) if _confirmable(at, t)]
+    spike = None
+    if spike_taus:
+        spike = _family_best(ps_fine, ft, fy, ps_raw, pt, py, pw, delta, at,
+                             "spike", [2.5, 4.5, 7.0, 11.0, 16.0],
+                             spike_taus, t_end, bin_width)
+    return {
+        "const_loss": const_loss,
+        "step": step,
+        "rise": rise,
+        "spike": spike,
+        "sigma": sigma,
+        "delta": delta,
+    }
 
-    Window medians are taken on a fixed grid so that "sustained"
-    means two overlapping windows in a row, not two readings. The
-    threshold sits above the pre-change operating-level band: a
-    quarter of the total rise, capped at 0.30 log units. The
-    floor is half the total rise (capped at 0.18), so for a small
-    rise the threshold stays low enough that the crossing is not
-    most of the rise late, while for a large rise a window of
-    mostly high-mode readings cannot fake a crossing.
+
+def _post_trend(fbt, fby, fbw, tau):
+    """Ratio of late-post to early-post bin levels after tau."""
+    t_end = fbt[-1]
+    post_span = t_end - tau
+    if post_span <= 0:
+        return 1.0
+    early_cut = tau + 0.3 * post_span
+    late_cut = t_end - 0.3 * post_span
+    early = [(fby[i], fbw[i]) for i in range(len(fbt)) if tau <= fbt[i] <= early_cut]
+    late = [(fby[i], fbw[i]) for i in range(len(fbt)) if fbt[i] >= late_cut]
+    if not early or not late:
+        return 1.0
+    def wmed(items):
+        vals = []
+        for v, w in items:
+            vals.extend([v] * max(1, int(round(w))))
+        return _median(sorted(vals))
+    return math.exp(wmed(late) - wmed(early))
+
+
+def _spike_gate(active, tau, dur):
+    """Confirm a spike on raw readings: a multi-reading, multi-day
+    elevation above the pre-onset high regime, then recovery.
+
+    Elevated readings are clustered by time (a gap over 5 days ends
+    the cluster) so that slightly-high recovery readings at the end
+    of the series do not extend the elevation. During a genuine
+    plateau nearly every active reading is elevated; a step's high
+    operating level elevates only about half of them, so the
+    elevated fraction inside the model's plateau window must be
+    at least 0.6.
     """
-    total = end_level - base
-    thr = base + max(min(0.18, 0.5 * total), min(0.30, 0.25 * total))
-    win = 12.0
-    if len(ct) < 4:
-        return None
-    span = ct[-1] - ct[0]
-    step = max(2.0, span / 45.0)
-    starts = []
-    s = ct[0]
-    while s <= ct[-1] - win:
-        i = bisect.bisect_left(ct, s)
-        j = bisect.bisect_left(ct, s + win)
-        if j - i >= 3:
-            starts.append((s, median(cl[i:j])))
-        s += step
-    for k in range(len(starts) - 1):
-        t0, m0 = starts[k]
-        t1, m1 = starts[k + 1]
-        if m0 > thr and m1 > thr:
-            # Refine inside the window: the first time a 6-day
-            # forward median clears the threshold is the onset,
-            # not the start of the 12-day window that straddles it.
-            cand = t0
-            for t in ct:
-                if t < t0 or t > t0 + win:
-                    continue
-                j = bisect.bisect_left(ct, t + 6.0)
-                i = bisect.bisect_left(ct, t)
-                if j - i >= 3 and median(cl[i:j]) > thr:
-                    cand = t
+    pre = [lv for t, lv in active if t < tau]
+    if len(pre) < 6:
+        return False
+    high_ref = _quantile(sorted(pre), 0.75)
+    cut = high_ref + math.log(1.18)
+    flags = _mark_glitches(active)
+    elev = [(t, lv) for i, (t, lv) in enumerate(active) if t >= tau and lv > cut and not flags[i]]
+    if not elev:
+        return False
+    cluster = [elev[0]]
+    for item in elev[1:]:
+        if item[0] - cluster[-1][0] <= 5.0:
+            cluster.append(item)
+        else:
+            break
+    if len(cluster) < 2:
+        return False
+    if cluster[-1][0] - cluster[0][0] < 1.2:
+        return False
+    win_end = tau + dur + min(4.0, dur)
+    window = [(t, lv) for t, lv in active if tau <= t <= win_end]
+    elev_in_win = [1 for t, lv in window if lv > cut]
+    if window and len(elev_in_win) / len(window) < 0.55:
+        return False
+    peak = max(lv for _, lv in cluster)
+    rec_cut = 0.5 * (high_ref + peak)
+    rec = [(t, lv) for i, (t, lv) in enumerate(active) if t > cluster[-1][0] and lv <= rec_cut and not flags[i]]
+    if len(rec) < 3:
+        return False
+    return rec[-1][0] - rec[0][0] >= 2.0
+
+
+def _elevation_gate(active, bt, by, bw, tau, kind, dur=4.5):
+    """Confirm a change is backed by sustained elevated bins.
+
+    A bin is elevated when its level exceeds the pre-onset bins'
+    high regime by 8%. Bin levels average out the recurring
+    operating levels, so single high-level readings cannot fake
+    elevation. Step/rise need elevated bins holding at least 6
+    readings and spanning at least 6 days (this rejects a departure
+    confined to the last few readings, which lights up one bin).
+    Spikes are confirmed on raw readings by _spike_gate.
+    """
+    if kind == "spike":
+        return _spike_gate(active, tau, dur)
+    pre = [by[i] for i in range(len(bt)) if bt[i] < tau]
+    if len(pre) >= 3:
+        high_ref = _quantile(sorted(pre), 0.75)
+    elif pre:
+        high_ref = max(pre)
+    else:
+        high_ref = _quantile(sorted(by), 0.5)
+    cut = high_ref + math.log(1.08)
+    elev = [i for i in range(len(bt)) if bt[i] >= tau and by[i] > cut]
+    if not elev:
+        return False
+    if sum(bw[i] for i in elev) < 6:
+        return False
+    return bt[elev[-1]] - bt[elev[0]] >= 6.0
+
+
+def _rise_early_elevation_ok(active, rise):
+    """Check the early post-onset readings really start rising.
+
+    A step can be mimicked by a two-stage rise whose first stage is
+    invented; a genuine rise's early readings sit near the level
+    its shape predicts. Judged on raw readings in the first 35% of
+    the post-onset span.
+    """
+    tau = rise["tau"]
+    t_end = active[-1][0]
+    post_span = t_end - tau
+    if post_span <= 0:
+        return True
+    win_end = tau + 0.35 * post_span
+    seg = [(t, lv) for t, lv in active if tau <= t <= win_end]
+    pre = [lv for t, lv in active if t < tau]
+    if len(seg) < 3 or len(pre) < 3:
+        return True
+    observed = _envelope([lv for _, lv in seg]) - _envelope(pre)
+    span = max(t_end - tau, 1e-9)
+    expected = rise["params"][1] * (
+        sum(_rise_shape(_clip01((t - tau) / span), rise["shape"]) for t, _ in seg) / len(seg)
+    )
+    return observed >= max(0.015, 0.3 * expected)
+
+
+def _envelope(vals):
+    """Upper envelope of a set of log readings: mean of the upper
+    half, stabler than a high quantile on a handful of readings."""
+    s = sorted(vals)
+    return sum(s[len(s) // 2:]) / max(1, len(s) - len(s) // 2)
+
+
+def _fine_bins_dedup(active):
+    """Fine bins over active readings with duplicate timestamps
+    collapsed to one point each."""
+    dedup = []
+    for t, lv in active:
+        if dedup and dedup[-1][0] == t:
+            dedup[-1][1].append(lv)
+        else:
+            dedup.append((t, [lv]))
+    active_d = [(t, _median(sorted(lvs))) for t, lvs in dedup]
+    return _make_fine_bins(active_d)
+
+
+def _flat_stretch(fbt, fby, tau, shape, a, t_end, pred_shapes=None):
+    """True when some 12-day window shortly after tau stays flat
+    while the rise curve predicts clear growth across it: a
+    baseline block absorbed as the start of the curve. Growth is
+    measured on fine-bin envelopes, which average the operating
+    regimes out; windows whose predicted growth is small are
+    exempt, since their envelope is mostly noise. When
+    pred_shapes is given, the smallest predicted growth across
+    those shapes is used, so a mis-chosen family shape does not
+    manufacture a flat stretch."""
+    span = max(t_end - tau, 1e-9)
+    shapes = pred_shapes if pred_shapes else [shape]
+    for s in (tau, tau + 5.0, tau + 10.0):
+        if s + 12.0 > t_end:
+            continue
+        pred = min(
+            a * (
+                _rise_shape(_clip01((s + 12.0 - tau) / span), sh)
+                - _rise_shape(_clip01((s + 2.0 - tau) / span), sh)
+            )
+            for sh in shapes
+        )
+        if pred < 0.15:
+            continue
+        idx_a = [i for i in range(len(fbt)) if s + 2.0 <= fbt[i] < s + 7.0]
+        idx_b = [i for i in range(len(fbt)) if s + 7.0 <= fbt[i] < s + 12.0]
+        if len(idx_a) < 2 or len(idx_b) < 2:
+            continue
+        growth = _envelope([fby[i] for i in idx_b]) - _envelope([fby[i] for i in idx_a])
+        if growth < 0.3 * pred - 0.02:
+            return True
+    return False
+
+
+def _refine_rise_onset(active, rise):
+    """Refine a rise onset from the departure past the baseline
+    envelope.
+
+    A free-intercept rise fit can start its curve early to absorb
+    baseline level blocks. The onset is where the level departs
+    from the baseline's high operating regime: find the first
+    time the upper envelope of the readings (75th percentile over
+    a 7-day window) exceeds that regime, then fit the rise curve
+    anchored at the regime level over the surrounding window and
+    read the onset off the best-fitting curve. A candidate onset
+    is rejected when the readings stay flat through the window
+    where its curve already predicts clear growth: a baseline
+    block sitting at the high regime is not a departure.
+    """
+    pt = [t for t, _ in active]
+    py = [lv for _, lv in active]
+    tau0 = rise["tau"]
+    shapes = sorted({rise["shape"], "vlin", "vquad", "lin"})
+    pre = [lv for t, lv in active if t < tau0]
+    if len(pre) < 6:
+        return tau0
+    l_hi = _quantile(sorted(pre), 0.75)
+    t_end = pt[-1]
+    span0 = max(t_end - tau0, 1e-9)
+    # The scan onset is suspect early when the readings stay flat
+    # through the window where its curve already predicts clear
+    # growth (a baseline block absorbed as curve start), and
+    # suspect late when the readings just before it already sit
+    # above the baseline high regime. Otherwise keep it.
+    fbt, fby, _fbw = _fine_bins_dedup(active)
+    early_suspect = _flat_stretch(fbt, fby, tau0, rise["shape"], rise["params"][1], t_end, shapes)
+    late_suspect = False
+    early_pre = [lv for t, lv in active if t < tau0 - 12.0]
+    l_hi_early = _envelope(early_pre) if len(early_pre) >= 6 else l_hi
+    tail_a = [lv for t, lv in active if tau0 - 14.0 <= t < tau0 - 7.0]
+    tail_b = [lv for t, lv in active if tau0 - 7.0 <= t < tau0]
+    if len(tail_a) >= 3 and len(tail_b) >= 3:
+        e_a = _envelope(tail_a)
+        e_b = _envelope(tail_b)
+        late_suspect = e_b > l_hi_early + math.log(1.06) and e_b - e_a >= 0.02
+    if not early_suspect and not late_suspect:
+        return tau0
+    cut = l_hi + math.log(1.18)
+    t_exc = None
+    for i in range(len(active)):
+        win = [lv for t, lv in active[i:] if t <= pt[i] + 7.0]
+        if len(win) >= 3 and _quantile(sorted(win), 0.75) > cut:
+            t_exc = pt[i]
+            break
+    if t_exc is None:
+        return tau0
+    diffs = sorted(abs(py[i + 1] - py[i]) for i in range(len(py) - 1))
+    sigma = min(0.35, max(0.02, 1.4826 * _median(diffs) / math.sqrt(2.0))) if diffs else 0.1
+    delta = max(0.12, 1.345 * sigma)
+    window = [(t, lv) for t, lv in active if t >= tau0 - 10.0]
+    if len(window) > 800:
+        wstride = len(window) // 800
+        window = window[::wstride]
+    lo_t = max(pt[0] + 0.5, tau0 - 20.0) if late_suspect else tau0
+    hi_t = t_exc + 8.0 if early_suspect else tau0
+    cands = [tau0]
+    for i in range(len(pt) - 1):
+        mid = 0.5 * (pt[i] + pt[i + 1])
+        if lo_t <= mid <= hi_t:
+            cands.append(mid)
+    if len(cands) > 60:
+        cstep = len(cands) / 60.0
+        cands = [cands[int(j * cstep)] for j in range(60)]
+    best = None
+    for tau in cands:
+        if not _confirmable(pt, tau):
+            continue
+        span = max(t_end - tau, 1e-9)
+        post = [(t, lv) for t, lv in window if t >= tau]
+        if len(post) < 5:
+            continue
+        for shape in shapes:
+            gs = [_rise_shape(_clip01((t - tau) / span), shape) for t, _ in post]
+            den = sum(g * g for g in gs)
+            if den <= 0:
+                continue
+            a = sum(g * (lv - l_hi) for g, (_, lv) in zip(gs, post)) / den
+            for _ in range(10):
+                num = 0.0
+                den = 0.0
+                for g, (_, lv) in zip(gs, post):
+                    r = lv - l_hi - a * g
+                    w = 1.0 if abs(r) <= delta else delta / max(abs(r), 1e-12)
+                    num += w * g * (lv - l_hi)
+                    den += w * g * g
+                if den <= 0:
                     break
-            # A forward median crosses the threshold only after the
-            # rise has already climbed partway, so the crossing lags
-            # the true onset. When the post period is well described
-            # by a straight line in value space (a linear rise),
-            # correct for that lag: the crossing time minus the time
-            # the fitted line needed to climb from base to the
-            # threshold. The line is fitted to binned levels, not
-            # raw readings: a single reading jumps between the two
-            # operating modes, so a raw fit's residuals are mostly
-            # mode noise and its guard never fires, while a bin
-            # level averages the modes away. When the line fit is
-            # poor (accelerating or saturating rises) the correction
-            # is unreliable, so the crossing stands.
-            i = bisect.bisect_left(ct, cand)
-            bx = []
-            by = []
-            j = i
-            while j < len(ct):
-                k = bisect.bisect_left(ct, ct[j] + 6.0)
-                if k - j >= 3:
-                    lvl = window_level(cl[j:k])
-                    if lvl is not None:
-                        bx.append(0.5 * (ct[j] + ct[k - 1]))
-                        by.append(math.exp(lvl))
-                j = k if k > j else j + 1
-            if len(bx) >= 3:
-                n = float(len(bx))
-                mx = sum(bx) / n
-                my = sum(by) / n
-                sxx = sum((x - mx) ** 2 for x in bx)
-                sxy = sum((x - mx) * (y - my) for x, y in zip(bx, by))
-                slope = sxy / sxx if sxx > 0 else 0.0
-                inter = my - slope * mx
-                rms = math.sqrt(
-                    sum((y - (inter + slope * x)) ** 2
-                        for x, y in zip(bx, by)) / n
-                )
-                if slope > 0.0 and my > 0.0 and rms / my < 0.08:
-                    back = (math.exp(thr) - math.exp(base)) / slope - 3.0
-                    if 0.0 < back <= 20.0:
-                        cand = max(ct[0], cand - back)
-            # Small-rise onset from the shape line: for a small
-            # total rise the forward-median crossing is most of
-            # the rise late, and no local correction can recover
-            # it. The shape line is fitted over the whole post
-            # period from near the transition, so back-extrapolating
-            # it to just above base lands near the onset. Only for
-            # small rises: for a large rise the log curve is
-            # concave and the extrapolation overshoots early.
-            if line is not None and total < 0.4:
-                slope, inter = line
-                if slope > 0.0:
-                    onset_line = (base + 0.03 - inter) / slope
-                    if cand - 25.0 <= onset_line <= cand:
-                        cand = onset_line
-            # Departure refinement: a forward median crosses the
-            # threshold early for a fast rise, because its window
-            # already contains post-onset readings. The onset is
-            # where the 12-day backward level first leaves the
-            # baseline, less half the window. The backward level
-            # is the mean of p25 and p75, which sits stably
-            # between the two operating modes where a median
-            # would land on one mode or the other.
-            for t in ct:
-                if t < cand:
-                    continue
-                i = bisect.bisect_left(ct, t - 12.0)
-                j = bisect.bisect_left(ct, t)
-                if j - i >= 4:
-                    lvl = window_level(cl[i:j])
-                    if lvl is not None and lvl > base + 0.20:
-                        dep = t - 6.0
-                        if cand - 2.0 <= dep <= cand + 6.0:
-                            cand = dep
-                        break
-            return cand
-    return None
+                a_new = num / den
+                if abs(a_new - a) < 1e-9:
+                    a = a_new
+                    break
+                a = a_new
+            if a <= 0:
+                continue
+            if _flat_stretch(fbt, fby, tau, shape, a, t_end):
+                continue
+            loss = 0.0
+            for t, lv in window:
+                if t < tau:
+                    pred = l_hi
+                else:
+                    pred = l_hi + a * _rise_shape(_clip01((t - tau) / span), shape)
+                loss += _huber_rho((lv - pred) / delta)
+            if best is None or loss < best[0]:
+                best = (loss, tau)
+    return best[1] if best is not None else tau0
 
 
-def confirmed(ta, onset):
-    """Confirmation rules: >=6 active readings strictly before onset
-    spanning >=10 days, and >=7 at/after onset spanning >=14 days."""
-    pre = [t for t in ta if t < onset]
-    post = [t for t in ta if t >= onset]
-    if len(pre) < 6 or len(post) < 7:
+def _post_slope(fbt, fby, fbw, tau):
+    """Weighted slope of fine-bin levels after tau.
+
+    Returns (growth, z): the fitted log growth across the post
+    span and its z-score. Bins keep an end burst of duplicate
+    timestamps from levering the fit.
+    """
+    idx = [i for i in range(len(fbt)) if fbt[i] >= tau]
+    if len(idx) < 4:
+        return 0.0, 0.0
+    xs = [fbt[i] - tau for i in idx]
+    ys = [fby[i] for i in idx]
+    ws = [fbw[i] for i in idx]
+    params, _loss = _fit_huber([[1.0] * len(xs), xs], ys, ws, 0.15)
+    resid = [ys[i] - (params[0] + params[1] * xs[i]) for i in range(len(xs))]
+    sigma = max(0.02, 1.4826 * _median(sorted(abs(r) for r in resid)))
+    sw = sum(ws)
+    xbar = sum(w * x for w, x in zip(ws, xs)) / sw
+    sxx = sum(w * (x - xbar) ** 2 for w, x in zip(ws, xs))
+    if sxx <= 0:
+        return 0.0, 0.0
+    se = sigma / math.sqrt(sxx)
+    z = params[1] / se if se > 0 else 0.0
+    return params[1] * xs[-1], z
+
+
+# ----------------------------------------------------------------------
+# End-of-series departure rule (insufficient data, rule C)
+# ----------------------------------------------------------------------
+
+def _mark_glitches(active):
+    """Flag isolated single-reading upward glitches among active readings."""
+    n = len(active)
+    flags = [False] * n
+    for i in range(n):
+        neigh = [active[j][1] for j in range(max(0, i - 4), min(n, i + 5)) if j != i]
+        if len(neigh) < 3:
+            continue
+        local = _median(sorted(neigh))
+        if active[i][1] - local > math.log(2.6):
+            before_ok = any(active[j][1] < local + math.log(1.5) for j in range(max(0, i - 4), i))
+            after_ok = any(active[j][1] < local + math.log(1.5) for j in range(i + 1, min(n, i + 5)))
+            if before_ok and after_ok:
+                flags[i] = True
+    return flags
+
+
+def _check_tail_departure(active, pairs):
+    """True when a clear upward departure is confined to the last
+    2-5 active readings (glitches excluded) within the last 7 days."""
+    flags = _mark_glitches(active)
+    filt = [active[i] for i in range(len(active)) if not flags[i]]
+    if len(filt) < 12:
         return False
-    if pre[-1] - pre[0] < 10.0:
+    # Baseline references from pre-tail bins (exclude the last 5).
+    pre = filt[:-5]
+    if len(pre) < 8:
         return False
-    if post[-1] - post[0] < 14.0:
+    _, pby, _ = _make_bins(pre)
+    srt = sorted(pby)
+    base_med = _median(srt)
+    high_ref = _quantile(srt, 0.75)
+    elev_cut = high_ref + math.log(1.22)
+    # Maximal run of elevated readings at the very end.
+    run = 0
+    for i in range(len(filt) - 1, -1, -1):
+        if filt[i][1] > elev_cut:
+            run += 1
+        else:
+            break
+    if run < 2 or run > 5:
+        return False
+    tail = filt[len(filt) - run:]
+    tail_med = _median(sorted(lv for _, lv in tail))
+    if tail_med - base_med < math.log(1.35):
+        return False
+    # A decaying tail looks like a restart transient, not a departure.
+    if run >= 3 and tail[0][1] - tail[-1][1] > 0.35 and all(
+        tail[j][1] >= tail[j + 1][1] for j in range(run - 1)
+    ):
+        return False
+    # Time condition on full active timestamps (glitches kept).
+    at = [t for t, _ in active]
+    first_elev_t = tail[0][0]
+    idx = bisect.bisect_left(at, first_elev_t)
+    if idx <= 0:
+        return False
+    last_pre_t = at[idx - 1]
+    last_active_t = at[-1]
+    if last_active_t - 0.5 * (last_pre_t + first_elev_t) >= 7.0:
+        return False
+    # Baseline must be established before the departure.
+    if last_pre_t - at[0] < 10.0:
         return False
     return True
 
 
-def rule_c_insufficient(ta, cl_t, cl_v, base, bins):
-    """Rule C: clear upward departure only at the very end.
+# ----------------------------------------------------------------------
+# Onset refinement on raw active readings
+# ----------------------------------------------------------------------
 
-    The tail holds 2-5 elevated active readings (glitches excluded)
-    and the tail is under 7 days by the brief's midpoint measure.
-    A restart transient, a return to an earlier high regime, or a
-    lone glitch does not trigger it.
-    """
-    if len(cl_t) < 3:
-        return False
-    thr = base + LN(1.5)
-    # Elevated readings at the very end, walking backwards, allowing
-    # a single non-elevated reading (a cycle trough) inside the tail.
-    tail = []
-    i = len(cl_t) - 1
-    gaps = 0
-    while i >= 0:
-        if cl_v[i] > thr:
-            tail.append(i)
+def _model_cols(kind, times, tau, extra, t_end):
+    if kind == "step":
+        return _step_cols(times, tau, extra)
+    if kind == "rise":
+        return _rise_cols(times, tau, t_end, extra)
+    return _spike_cols(times, tau, extra)
+
+
+class _PrefixSums:
+    """Weighted prefix sums over sorted points for O(1) segment LS."""
+
+    def __init__(self, times, ys, ws=None):
+        self.t = times
+        self.w = ws if ws is not None else [1.0] * len(times)
+        n = len(times)
+        self.n = [0.0] * (n + 1)
+        self.st = [0.0] * (n + 1)
+        self.st2 = [0.0] * (n + 1)
+        self.st3 = [0.0] * (n + 1)
+        self.st4 = [0.0] * (n + 1)
+        self.sy = [0.0] * (n + 1)
+        self.sty = [0.0] * (n + 1)
+        self.st2y = [0.0] * (n + 1)
+        self.syy = [0.0] * (n + 1)
+        for i in range(n):
+            t, y, w = times[i], ys[i], self.w[i]
+            t2 = t * t
+            self.n[i + 1] = self.n[i] + w
+            self.st[i + 1] = self.st[i] + w * t
+            self.st2[i + 1] = self.st2[i] + w * t2
+            self.st3[i + 1] = self.st3[i] + w * t2 * t
+            self.st4[i + 1] = self.st4[i] + w * t2 * t2
+            self.sy[i + 1] = self.sy[i] + w * y
+            self.sty[i + 1] = self.sty[i] + w * t * y
+            self.st2y[i + 1] = self.st2y[i] + w * t2 * y
+            self.syy[i + 1] = self.syy[i] + w * y * y
+
+    def seg(self, lo_t, hi_t):
+        """(n, St, St2, St3, St4, Sy, Sty, St2y) for lo_t <= t < hi_t."""
+        a = bisect.bisect_left(self.t, lo_t)
+        b = bisect.bisect_left(self.t, hi_t)
+        return (
+            self.n[b] - self.n[a],
+            self.st[b] - self.st[a],
+            self.st2[b] - self.st2[a],
+            self.st3[b] - self.st3[a],
+            self.st4[b] - self.st4[a],
+            self.sy[b] - self.sy[a],
+            self.sty[b] - self.sty[a],
+            self.st2y[b] - self.st2y[a],
+        )
+
+    def total_yy(self):
+        return self.syy[-1]
+
+    def total_y(self):
+        return self.sy[-1]
+
+    def total_n(self):
+        return self.n[-1]
+
+
+def _ls_loss_2col(ps, sg, sg2, sgy):
+    """LS loss and params for y ~ L0 + a*g given sums of g."""
+    n = ps.total_n()
+    sy = ps.total_y()
+    mat = [[n, sg], [sg, sg2 + 1e-12]]
+    vec = [sy, sgy]
+    params = _solve_linear(mat, vec)
+    loss = ps.total_yy() - 2.0 * (params[0] * vec[0] + params[1] * vec[1]) + (
+        params[0] * params[0] * mat[0][0]
+        + 2.0 * params[0] * params[1] * mat[0][1]
+        + params[1] * params[1] * mat[1][1]
+    )
+    return loss, params
+
+
+def _ls_loss_candidate(ps, times, ys, kind, tau, extra, t_end):
+    """Least-squares loss of the model at tau via prefix sums."""
+    INF = float("inf")
+    if kind == "step":
+        ramp = extra
+        if ramp <= 0.0:
+            n_p, _, _, _, _, sy_p, _, _ = ps.seg(tau, INF)
+            return _ls_loss_2col(ps, n_p, n_p, sy_p)
+        n_w, st_w, st2_w, _, _, sy_w, sty_w, _ = ps.seg(tau, tau + ramp)
+        n_a, _, _, _, _, sy_a, _, _ = ps.seg(tau + ramp, INF)
+        sg = (st_w - tau * n_w) / ramp + n_a
+        sg2 = (st2_w - 2.0 * tau * st_w + tau * tau * n_w) / (ramp * ramp) + n_a
+        sgy = (sty_w - tau * sy_w) / ramp + sy_a
+        return _ls_loss_2col(ps, sg, sg2, sgy)
+    if kind == "rise":
+        shape = extra
+        d = max(t_end - tau, 1e-9)
+        n_p, st_p, st2_p, st3_p, st4_p, sy_p, sty_p, st2y_p = ps.seg(tau, INF)
+        if shape == "lin":
+            sg = (st_p - tau * n_p) / d
+            sg2 = (st2_p - 2.0 * tau * st_p + tau * tau * n_p) / (d * d)
+            sgy = (sty_p - tau * sy_p) / d
+            return _ls_loss_2col(ps, sg, sg2, sgy)
+        if shape == "quad":
+            d2 = d * d
+            sg = (st2_p - 2.0 * tau * st_p + tau * tau * n_p) / d2
+            sg2 = (
+                st4_p
+                - 4.0 * tau * st3_p
+                + 6.0 * tau * tau * st2_p
+                - 4.0 * tau ** 3 * st_p
+                + tau ** 4 * n_p
+            ) / (d2 * d2)
+            sgy = (st2y_p - 2.0 * tau * sty_p + tau * tau * sy_p) / d2
+            return _ls_loss_2col(ps, sg, sg2, sgy)
+        if shape == "two":
+            mid = tau + 0.5 * d
+            n_1, _, _, _, _, sy_1, _, _ = ps.seg(tau, mid)
+            n_2, _, _, _, _, sy_2, _, _ = ps.seg(mid, INF)
+            sg = 0.5 * n_1 + n_2
+            sg2 = 0.25 * n_1 + n_2
+            sgy = 0.5 * sy_1 + sy_2
+            return _ls_loss_2col(ps, sg, sg2, sgy)
+        # pow shapes: iterate the post segment directly
+        sg = sg2 = sgy = 0.0
+        i0 = bisect.bisect_left(times, tau)
+        for i in range(i0, len(times)):
+            g = _rise_shape(_clip01((times[i] - tau) / d), shape)
+            w = ps.w[i]
+            sg += w * g
+            sg2 += w * g * g
+            sgy += w * g * ys[i]
+        return _ls_loss_2col(ps, sg, sg2, sgy)
+    # spike: three columns [1, p, q]
+    dur = extra
+    dec = min(4.0, dur)
+    e1, e2 = tau + dur, tau + dur + dec
+    n_a, _, _, _, _, sy_a, _, _ = ps.seg(tau, e1)
+    n_b, st_b, st2_b, _, _, sy_b, sty_b, _ = ps.seg(e1, e2)
+    n_c, _, _, _, _, sy_c, _, _ = ps.seg(e2, INF)
+    # in the decay window s = (t - e1) / dec, p = 1 - s, q = s
+    ss = (st_b - e1 * n_b) / dec
+    ss2 = (st2_b - 2.0 * e1 * st_b + e1 * e1 * n_b) / (dec * dec)
+    ssy = (sty_b - e1 * sy_b) / dec
+    sp = n_a + (n_b - ss)
+    sq = ss + n_c
+    sp2 = n_a + (n_b - 2.0 * ss + ss2)
+    sq2 = ss2 + n_c
+    spq = ss - ss2
+    spy = sy_a + (sy_b - ssy)
+    sqy = ssy + sy_c
+    n = ps.total_n()
+    sy = ps.total_y()
+    mat = [[n, sp, sq], [sp, sp2 + 1e-12, spq], [sq, spq, sq2 + 1e-12]]
+    vec = [sy, spy, sqy]
+    params = _solve_linear(mat, vec)
+    loss = ps.total_yy() - 2.0 * sum(params[i] * vec[i] for i in range(3)) + sum(
+        params[i] * params[j] * mat[i][j] for i in range(3) for j in range(3)
+    )
+    return loss, params
+
+
+def _raw_sigma(active):
+    if len(active) < 4:
+        return 0.1
+    diffs = sorted(abs(active[i + 1][1] - active[i][1]) for i in range(len(active) - 1))
+    sigma = 1.4826 * _median(diffs) / math.sqrt(2.0)
+    return min(0.4, max(0.02, sigma))
+
+
+
+# ----------------------------------------------------------------------
+# Classification
+# ----------------------------------------------------------------------
+
+def _analyze(ts, vs):
+    pairs = sorted((float(t), math.log(max(float(v), 1e-12))) for t, v in zip(ts, vs))
+    info = {"n": len(pairs)}
+    active = _split_active(pairs)
+    info["active_n"] = len(active)
+    if len(active) < 15:
+        info["label"] = "insufficient_data"
+        return info
+    span = active[-1][0] - active[0][0]
+    info["active_span"] = span
+    if span < 14.0:
+        info["label"] = "insufficient_data"
+        return info
+    bt, by, bw = _make_bins(active)
+    # Collapse duplicate timestamps (an end burst) to one point so
+    # trend and slope checks are not levered by repeated times.
+    dedup = []
+    for t, lv in active:
+        if dedup and dedup[-1][0] == t:
+            dedup[-1][1].append(lv)
         else:
-            gaps += 1
-            if gaps > 1 or not tail:
-                break
-        i -= 1
-    tail = tail[::-1]
-    if len(tail) < 2 or len(tail) > 5:
-        return False
-    # A return to an earlier high regime: the tail level matches an
-    # earlier sustained level (any bin median before the tail).
-    tail_med = median([cl_v[j] for j in tail])
-    tail_start = cl_t[tail[0]]
-    earlier = [m for (c, m, cnt) in bins if c < tail_start - 12.0]
-    if earlier and abs(tail_med - max(earlier)) < 0.20:
-        return False
-    # Restart transient: the tail follows a long inactive gap.
-    prev_t = cl_t[tail[0] - 1] if tail[0] > 0 else None
-    if prev_t is not None and tail_start - prev_t > 14.0:
-        # Elevated readings right after a long gap are a restart
-        # transient unless they persist; with <=5 readings they do not
-        # confirm a change.
-        return False
-    # Midpoint measure on full active timestamps (glitches included).
-    first_tail_t = cl_t[tail[0]]
-    pre_times = [t for t in ta if t < first_tail_t]
-    if not pre_times:
-        return False
-    last_pre = pre_times[-1]
-    mid = 0.5 * (last_pre + first_tail_t)
-    return (ta[-1] - mid) < 7.0
+            dedup.append((t, [lv]))
+    active_d = [(t, _median(sorted(lvs))) for t, lvs in dedup]
+    fbt, fby, fbw = _make_fine_bins(active_d)
+    fits = _raw_scan(active)
+    info["fits"] = fits
+    info["sigma"] = fits["sigma"]
+    info["spike_fit"] = fits["spike"]
+    loss_const = fits["const_loss"]
+    margin = max(2.5, 0.05 * loss_const)
+    info["margin"] = margin
+
+    step = fits["step"]
+    rise = fits["rise"]
+    spike = fits["spike"]
+
+    step_ok = False
+    step_ratio = 1.0
+    if step is not None:
+        step_ratio = math.exp(step["ls_params"][1])
+        step_ok = (
+            step_ratio >= 1.13
+            and (loss_const - step["loss"]) > margin
+            and _elevation_gate(active, bt, by, bw, step["tau"], "step")
+        )
+    rise_ok = False
+    rise_ratio = 1.0
+    if rise is not None:
+        rise_ratio = math.exp(rise["ls_params"][1])
+        rise_ok = (
+            rise_ratio >= 1.25
+            and (loss_const - rise["loss"]) > margin
+            and _elevation_gate(active, bt, by, bw, rise["tau"], "rise")
+        )
+    spike_ok = False
+    peak_ratio = 1.0
+    rec_ratio = 1.0
+    if spike is not None:
+        a_log, b_log = spike["ls_params"][1], spike["ls_params"][2]
+        peak_ratio = math.exp(a_log)
+        rec_ratio = math.exp(b_log)
+        recovery_ok = b_log <= 0.45 * a_log and rec_ratio <= 1.30
+        rivals = [f["loss"] for f in (step, rise) if f is not None]
+        rival_loss = min(rivals) if rivals else loss_const
+        spike_ok = (
+            peak_ratio >= 1.32
+            and recovery_ok
+            and (loss_const - spike["loss"]) > margin
+            and spike["loss"] <= rival_loss - 1.0
+            and _elevation_gate(active, bt, by, bw, spike["tau"], "spike", spike["dur"])
+        )
+    info.update(
+        step_ok=step_ok, step_ratio=step_ratio,
+        rise_ok=rise_ok, rise_ratio=rise_ratio,
+        spike_ok=spike_ok, peak_ratio=peak_ratio, rec_ratio=rec_ratio,
+    )
+
+    label = None
+    chosen = None
+    if spike_ok:
+        label, chosen = "spike_recovery", spike
+    if label is None and (step_ok or rise_ok):
+        slope_growth, slope_z = _post_slope(fbt, fby, fbw, step["tau"]) if step is not None else (0.0, 0.0)
+        slope_rise = slope_growth >= math.log(1.10) and slope_z >= 1.8
+        info["slope_growth"] = slope_growth
+        info["slope_z"] = slope_z
+        if step_ok and rise_ok:
+            early_ok = _rise_early_elevation_ok(active, rise)
+            trend = _post_trend(fbt, fby, fbw, min(step["tau"], rise["tau"]))
+            info["post_trend"] = trend
+            if rise["loss"] < step["loss"] - 8.0:
+                label, chosen = "sustained_rise", rise
+            elif rise["loss"] < step["loss"] - 2.0 and early_ok and (slope_rise or trend >= 1.25):
+                label, chosen = "sustained_rise", rise
+            elif slope_rise and rise["loss"] < step["loss"] + 3.0 and early_ok:
+                label, chosen = "sustained_rise", rise
+            elif trend >= 1.25 and early_ok and rise["loss"] < step["loss"] + 2.0:
+                label, chosen = "sustained_rise", rise
+            else:
+                label, chosen = "step_stable", step
+        elif rise_ok:
+            label, chosen = "sustained_rise", rise
+        elif (
+            rise is not None
+            and rise_ratio >= 1.20
+            and (loss_const - rise["loss"]) > 0.7 * margin
+            and rise["loss"] < step["loss"] + 3.0
+            and (
+                slope_rise
+                or _post_trend(fbt, fby, fbw, min(step["tau"], rise["tau"])) >= 1.22
+            )
+            and _elevation_gate(active, bt, by, bw, rise["tau"], "rise")
+            and _rise_early_elevation_ok(active, rise)
+        ):
+            label, chosen = "sustained_rise", rise
+        else:
+            label, chosen = "step_stable", step
+
+    if label is None:
+        if _check_tail_departure(active, pairs):
+            info["label"] = "insufficient_data"
+        else:
+            info["label"] = "no_change"
+        info["onset"] = None
+        return info
+
+    onset = chosen["tau"]
+    if label == "sustained_rise":
+        onset = _refine_rise_onset(active, chosen)
+    onset = min(max(onset, pairs[0][0]), pairs[-1][0])
+    info["label"] = label
+    info["onset"] = onset
+    info["tau0"] = chosen["tau"]
+    return info
 
 
 def classify(ts, vs):
-    """Return (label, onset_time or None)."""
-    n = len(ts)
-    if n < 4:
-        return "insufficient_data", None
-    lv = [LN(v) if v > 0 else -30.0 for v in vs]
-    order = sorted(range(n), key=lambda i: ts[i])
-    ts = [ts[i] for i in order]
-    lv = [lv[i] for i in order]
-
-    active_idx, _floor = split_floor(ts, lv)
-    ta = [ts[i] for i in active_idx]
-    la = [lv[i] for i in active_idx]
-    n_active = len(ta)
-    # Rule A: fewer than 15 active readings.
-    if n_active < 15:
-        return "insufficient_data", None
-    span = ta[-1] - ta[0]
-    # Rule B: active span under 14 days.
-    if span < 14.0:
-        return "insufficient_data", None
-
-    glitch = find_glitches(ta, la)
-    ct = [t for k, t in enumerate(ta) if k not in glitch]
-    cl = [v for k, v in enumerate(la) if k not in glitch]
-    if len(ct) < 8:
-        ct, cl = ta, la
-
-    width = max(4.0, span / 20.0)
-    bins = [b for b in time_bins(ct, cl, width) if b[2] >= 2]
-    if len(bins) < 4:
-        bins = time_bins(ct, cl, width)
-    if not bins:
-        return "no_change", None
-    t_start, t_end = ta[0], ta[-1]
-    # Levels are read from the burst-stripped series: the end
-    # burst would otherwise dominate the late window.
-    bt, bl = strip_end_burst(ct, cl)
-    early = [v for t, v in zip(bt, bl) if t < t_start + 0.25 * span]
-    late = [v for t, v in zip(bt, bl) if t > t_end - 0.15 * span]
-    # Levels from matched percentiles: a change in the mix of
-    # operating levels moves p25 and p75 in opposite directions and
-    # cancels, while a real change moves both the same way.
-    e25, e75 = level_pair(early)
-    l25, l75 = level_pair(late)
-    if e25 is None or l25 is None:
-        return "no_change", None
-    base = 0.5 * (e25 + e75)
-    change = 0.5 * ((l25 - e25) + (l75 - e75))
-    end_level = base + change
-    base_med = base
-    # Peak as the largest clean reading: a fine-bin median dilutes
-    # a short spike (its bin mixes spike and baseline readings),
-    # and a percentile misses a spike that is only a few readings
-    # out of many. Glitches are already removed, and a restart
-    # transient tops out below the 0.45 gate.
-    peak = max(cl)
-
-    # --- Spike first: a peak that returns to baseline must not be
-    # read as a step just because the recovery level sits a little
-    # above the early baseline (a long gap can leave the spike's own
-    # bins among the last ones). ---
-    if peak - base >= 0.45:
-        thr = base + LN(1.5)
-        # Elevated cluster: maximal run of clean readings above thr,
-        # allowing gaps up to 10 days inside the cluster.
-        best = None  # (count, span, peak_log, start_t, end_t, idxs)
-        run = []
-
-        def _flush(run):
-            nonlocal best
-            if not run:
-                return
-            idxs = run
-            cnt = len(idxs)
-            sp = ct[idxs[-1]] - ct[idxs[0]]
-            pk = max(cl[j] for j in idxs)
-            if best is None or cnt > best[0]:
-                best = (cnt, sp, pk, ct[idxs[0]], ct[idxs[-1]], idxs)
-
-        for i, (t, v) in enumerate(zip(ct, cl)):
-            if v > thr:
-                if run and t - ct[run[-1]] > 10.0:
-                    _flush(run)
-                    run = [i]
-                else:
-                    run.append(i)
-            else:
-                _flush(run)
-                run = []
-        _flush(run)
-        if best is not None:
-            cnt, sp, pk, start_t, end_t, idxs = best
-            # Validate against the level just before the cluster, not
-            # the early baseline: a high operating-level block after
-            # a step is not a spike, however far it sits above the
-            # early level.
-            pre_vals = [v for t, v in zip(ct, cl)
-                        if start_t - 15.0 <= t < start_t]
-            local_pre = window_level(pre_vals) if len(pre_vals) >= 4 else base
-            # A spike is a brief excursion: its cluster spans a
-            # small part of the series. A step's cluster runs to
-            # the end of the series and must not pass as a spike.
-            if (
-                cnt >= 2 and sp >= 1.0 and sp <= 0.4 * span
-                and pk - local_pre >= LN(1.8)
-            ):
-                after = [(t, v) for t, v in zip(ct, cl) if t > end_t]
-                if len(after) >= 5:
-                    rec = median([v for _, v in after])
-                    rec_span = after[-1][0] - after[0][0]
-                    # Recovery means the level came back most of the
-                    # way toward the pre-spike level from the peak (a
-                    # slow drift of the baseline itself is allowed),
-                    # not that it landed exactly on the early level.
-                    # The bound is tight: a step's post level sits
-                    # 0.4+ log above the pre level and must fail it.
-                    if (
-                        abs(rec - local_pre) < min(0.25, 0.4 * (pk - local_pre))
-                        and rec_span >= 5.0
-                    ):
-                        if confirmed(ta, start_t):
-                            return "spike_recovery", round(float(start_t), 4)
-
-    # --- Rule C: tail-only departure, checked before any
-    # persistent-change reading: a departure confined to the last
-    # few readings is insufficient data, whatever shape the tail
-    # happens to trace. The tail walk runs on the burst-stripped
-    # series: the dense end burst's readings scatter around the
-    # threshold, so a walk on the raw series can count a spurious
-    # 2-5 reading tail out of the burst of a confirmed step. ---
-    if rule_c_insufficient(ta, bt, bl, base, bins):
-        return "insufficient_data", None
-
-    # --- Persistent change to the end: step or sustained rise. ---
-    # The shape is judged on the post-split period (a rise keeps
-    # climbing after the split, a step does not); the onset then
-    # comes from the global step scan, whose long windows average
-    # over operating-level blocks.
-    if change >= 0.12:
-        tau0, step_score, first_tau = best_step_split(ct, cl, span)
-        shape = None
-        shape_slope = None
-        shape_inter = None
-        if first_tau is not None:
-            # The post-shape test starts half a window after the
-            # first half-score point, i.e. just after the true
-            # transition, so a step's own jump does not masquerade
-            # as a rising line in the bins.
-            start = first_tau + max(12.0, span / 5.0) / 2.0 + 2.0
-            shape, shape_slope, shape_inter = post_shape(ct, cl, start)
-        if (
-            shape != "rise"
-            and tau0 is not None
-            and step_score >= max(0.12, 0.5 * change)
-        ):
-            onset = refine_step_onset(ct, cl, tau0 - 12.0, tau0 + 12.0)
-            if onset is None:
-                onset = tau0
-            if confirmed(ta, onset):
-                return "step_stable", round(float(onset), 4)
-        shape_line = (
-            (shape_slope, shape_inter)
-            if shape_slope is not None else None
-        )
-        onset = rise_onset(ct, cl, base_med, end_level, line=shape_line)
-        if onset is not None and confirmed(ta, onset):
-            return "sustained_rise", round(float(onset), 4)
-        # An unconfirmed persistent-looking change falls through to
-        # no change.
-
-    return "no_change", None
+    """Return (label, onset_time or None) for one series."""
+    try:
+        info = _analyze(ts, vs)
+        label = info.get("label", "insufficient_data")
+        onset = info.get("onset")
+        if label in CHANGE_LABELS:
+            if onset is None or not math.isfinite(onset):
+                return ("insufficient_data", None)
+            return (label, float(onset))
+        return (label, None)
+    except Exception:
+        return ("insufficient_data", None)
 
 
-def main():
+def main(argv=None):
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    try:
-        names = sorted(
-            f for f in os.listdir(in_dir) if f.endswith(".in")
-        )
-    except OSError:
-        names = []
     os.makedirs(out_dir, exist_ok=True)
+    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
     for name in names:
-        stem = name[:-3]
-        in_path = os.path.join(in_dir, name)
-        out_path = os.path.join(out_dir, stem + ".out")
-        try:
-            with open(in_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            ts = [float(x) for x in data["timestamps"]]
-            vs = [float(x) for x in data["values"]]
-            label, onset = classify(ts, vs)
-        except Exception:
-            label, onset = "no_change", None
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        label, onset = classify(data["timestamps"], data["values"])
+        answer = {"label": label, "onset_time": onset}
+        out_path = os.path.join(out_dir, name[: -len(".in")] + ".out")
         with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {"label": label, "onset_time": onset},
-                    separators=(",", ":"),
-                )
-                + "\n"
-            )
+            fh.write(json.dumps(answer) + "\n")
     return 0
 
 
